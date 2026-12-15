@@ -47,7 +47,7 @@ const RULES = [
   // Trump / policy
   [/\btariffs?\b|trade war|\bduties\b|import tax/i, 30, -1, 'تعرفه'],
   [/pause (the )?tariffs|tariff (relief|exemption)|trade deal|deal with china|trade truce/i, 25, +1, 'توافق تجاری'],
-  [/\bbitcoin\b|\bbtc\b|\bcrypto(currency)?\b|stablecoin|digital assets?|strategic (bitcoin )?reserve/i, 30, +1, 'کریپتو'],
+  [/\bbitcoin\b|\bbtc\b|\bcrypto(currency)?\b|stablecoin|digital assets?|strategic (bitcoin )?reserve/i, 30, 0, 'کریپتو'],
   [/\bpowell\b|federal reserve|\bthe fed\b|\bfomc\b/i, 20, 0, 'فدرال رزرو'],
   [/rate cuts?|cut (interest )?rates|lower (interest )?rates|dovish/i, 25, +1, 'کاهش نرخ بهره'],
   [/rate hikes?|raise (interest )?rates|hawkish/i, 30, -1, 'افزایش نرخ بهره'],
@@ -293,6 +293,64 @@ Return ONLY a JSON array, one object per item: {"i": index, "impact": 0-100, "pr
   }
 }
 
+
+async function gemini(system, user, json = false) {
+  if (!LLM_KEY) return null;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ parts: [{ text: user }] }],
+        generationConfig: { maxOutputTokens: 4096, temperature: 0.3, thinkingConfig: { thinkingBudget: 0 }, ...(json ? { responseMimeType: 'application/json' } : {}) },
+      }),
+      signal: AbortSignal.timeout(50000),
+    });
+    if (!res.ok) throw new Error(`Gemini ${res.status}`);
+    const data = await res.json();
+    return (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
+  } catch (e) { console.error('[Radar] Gemini:', e.message); return null; }
+}
+
+const TRUMP_RE = /trump|truth social|white house|tariff/i;
+const WAR_RE = /\b(war|missile|strike|attack|invasion|troops|military|nuclear|drone|ceasefire|iran|israel|russia|ukraine|taiwan|gaza|houthi|nato)\b/i;
+
+async function onDemand(mode) {
+  const recent = (hours) => items.filter((it) => now - it.ts <= hours * 3600e3);
+  let pool, title, hours;
+  if (mode === 'trump') { hours = 24; title = '🇺🇸 <b>ترامپ و کاخ سفید</b>'; pool = recent(hours).filter((it) => /trump/i.test(it.src) || TRUMP_RE.test(it.title)); }
+  else if (mode === 'war') { hours = 12; title = '⚔️ <b>جنگ و ژئوپلیتیک</b>'; pool = recent(hours).filter((it) => WAR_RE.test(it.title)); }
+  else { hours = 3; title = '📡 <b>اسکن لحظه‌ای کریپتو</b>'; pool = recent(hours).filter((it) => it.score >= 20); }
+  pool.sort((a, b) => b.score - a.score);
+  pool = pool.slice(0, 12);
+
+  if (mode === 'ai') {
+    const list = pool.map((it, i) => `[${i + 1}] (${it.src}, score ${it.score}) ${it.title.slice(0, 240)}`).join('\n') || '(no notable news)';
+    const sys = `You are a senior crypto market strategist writing for a Persian-speaking trader on Telegram. Write in Persian. Plain text only (no markdown, no asterisks, no HTML), short lines, a few emojis as section markers.
+Structure: 1) one-line overall verdict for BTC in the next 4–24h (bullish/bearish/range) with a confidence %, 2) 3–5 key drivers from the news and markets, 3) main risks to watch, 4) a short practical takeaway (not financial advice). Max ~170 words. Base everything on the data given; do not invent prices or events.`;
+    const ctx = `Time: ${new Date(now).toISOString()}\nMarkets:\n${marketBlock(markets).replace(/<[^>]+>/g, '')}\n\nTop news (last 3h, keyword scored):\n${list}`;
+    const txt = await gemini(sys, ctx);
+    if (!txt) finishOnDemand('🧠 <b>تحلیل هوش مصنوعی</b>\n\nفعلاً هوش مصنوعی در دسترس نیست. چند دقیقه دیگر دوباره امتحان کن.');
+    finishOnDemand(`🧠 <b>تحلیل هوش مصنوعی بازار</b> · ${tehranTime()} تهران\n\n${esc(txt)}\n\n${marketBlock(markets)}`);
+  }
+
+  pool = pool.slice(0, mode === 'scan' ? 10 : 8);
+  await aiRescore(pool, markets);
+  pool.sort((a, b) => b.score - a.score);
+  const shown = pool.slice(0, mode === 'scan' ? 7 : 6);
+  const parts = [`${title} · ${tehranTime()} تهران`, ''];
+  if (mode === 'scan') parts.push(marketBlock(markets), '');
+  if (shown.length) {
+    parts.push(`🧭 جهت کلی: ${overallLean(shown)}`, '');
+    shown.forEach((it, i) => parts.push(`${i + 1}. ${itemLine(it)}`, ''));
+  } else {
+    parts.push(`در ${hours} ساعت گذشته خبر قابل‌توجهی در این دسته نبود.`);
+  }
+  parts.push(`<i>${items.length} خبر از ${RSS_SOURCES.length + TG_SOURCES.length - failed.length} منبع بررسی شد${failed.length ? ' · در دسترس نبود: ' + esc(failed.join('، ')) : ''}</i>`);
+  finishOnDemand(parts.join('\n').trim());
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
 function loadState() {
   try { if (existsSync(STATE_PATH)) return JSON.parse(readFileSync(STATE_PATH, 'utf8')); } catch {}
@@ -307,6 +365,20 @@ function saveState(st) {
 
 const state = loadState();
 const firstRun = !state.lastDigest;
+
+// On-demand modes, used by the Telegram bot (crypto/bot.mjs). They write one message to
+// RADAR_OUT and never touch the saved state, so the 15-minute digest and instant alerts are unaffected.
+const MODE = process.env.RADAR_MODE || '';
+const OUT = process.env.RADAR_OUT;
+const tehranTime = () => new Date().toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit' });
+function finishOnDemand(text) {
+  if (OUT) writeFileSync(OUT, text); else console.log(text);
+  process.exit(0);
+}
+if (MODE === 'prices') {
+  const mk = await fetchMarkets();
+  finishOnDemand(`💰 <b>قیمت‌های لحظه‌ای</b> · ${tehranTime()} تهران\n\n${marketBlock(mk)}`);
+}
 
 const results = await Promise.allSettled([
   ...RSS_SOURCES.map(async (s) => (await fetchRss(s)).map((i) => scoreItem(i, s))),
@@ -334,6 +406,8 @@ items = [...byKey.values()];
 const windowStart = firstRun ? now - 60 * 60e3 : Math.max(state.lastDigest - 5 * 60e3, now - 3 * 3600e3);
 const fresh = items.filter((it) => !state.seen[it.id] && it.ts >= windowStart).sort((a, b) => b.score - a.score);
 console.log(`[Radar] ${items.length} scored items, ${fresh.length} new, failed sources: ${failed.join(', ') || 'none'}`);
+
+if (MODE) await onDemand(MODE);
 
 // AI pass: only when something new could be alerted now or is going into a digest soon.
 const dueSoon = now - state.lastDigest >= (DIGEST_MIN - 1) * 60e3;

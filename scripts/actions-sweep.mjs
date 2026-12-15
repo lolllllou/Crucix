@@ -68,6 +68,12 @@ try {
 const text = buildBrief(raw, V2);
 console.log(text);
 
+// On-demand run from the Telegram bot: hand the brief back instead of sending it.
+if (process.env.SWEEP_OUT) {
+  writeFileSync(process.env.SWEEP_OUT, text);
+  process.exit(0);
+}
+
 if (process.env.DRY_RUN === '1') process.exit(0);
 
 const alerter = new TelegramAlerter({

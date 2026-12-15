@@ -19,13 +19,16 @@ concurrency:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --omit=dev || npm install --omit=dev
 
       - name: Restore radar state
         uses: actions/cache/restore@v4
@@ -41,12 +44,17 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: |
           end=$(( SECONDS + 345 * 60 ))
+          # Interactive bot (glass buttons) runs alongside the scheduled radar until this run ends.
+          BOT_UNTIL=$(( ($(date +%s) + 345 * 60) * 1000 )) node crypto/bot.mjs &
+          BOT_PID=$!
           while [ $SECONDS -lt $end ]; do
             start=$SECONDS
             timeout 240 node crypto/radar.mjs || echo "radar run failed, continuing"
             wait=$(( 300 - (SECONDS - start) ))
             [ $wait -gt 0 ] && [ $(( SECONDS + wait )) -lt $end ] && sleep $wait || break
           done
+          # Let the bot finish any check in progress, then stop it.
+          timeout 120 tail --pid=$BOT_PID -f /dev/null || kill $BOT_PID 2>/dev/null || true
 
       - name: Save radar state
         if: always()
