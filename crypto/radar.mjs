@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+// Crucix Crypto Radar — crypto-focused news scoring with Telegram delivery.
+// Sources: Trump's Truth Social posts, breaking-news Telegram channels, war/OSINT channels,
+// Wall Street and crypto RSS, whale alerts, live prices and Fear & Greed.
+// Each item gets an impact score (0-100), a rough probability of a sharp BTC move, and a lean.
+// High-impact items are sent at once; otherwise a digest goes out every 15 minutes.
+//
+// Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, optional DRY_RUN=1, CRYPTO_STATE (path),
+//      CRYPTO_FLASH_SCORE (default 70), CRYPTO_DIGEST_MINUTES (default 15).
+
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { TelegramAlerter } from '../lib/alerts/telegram.mjs';
+
+const STATE_PATH = process.env.CRYPTO_STATE || '.state/crypto.json';
+const FLASH_SCORE = Number(process.env.CRYPTO_FLASH_SCORE || 70);
+const DIGEST_MIN = Number(process.env.CRYPTO_DIGEST_MINUTES || 15);
+const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36';
+const now = Date.now();
+
+// ─── Sources ────────────────────────────────────────────────────────────────
+// weight: how much this source matters for crypto (Trump highest, as requested).
+const RSS_SOURCES = [
+  { id: 'trump', label: 'Trump · Truth Social', url: 'https://www.trumpstruth.org/feed', kind: 'trump', weight: 1.35, base: 25 },
+  { id: 'cointelegraph', label: 'Cointelegraph', url: 'https://cointelegraph.com/rss', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'decrypt', label: 'Decrypt', url: 'https://decrypt.co/feed', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'theblock', label: 'The Block', url: 'https://www.theblock.co/rss.xml', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'cnbc', label: 'CNBC Markets', url: 'https://www.cnbc.com/id/100003114/device/rss/rss.html', kind: 'wallst', weight: 0.95, base: 0 },
+  { id: 'marketwatch', label: 'MarketWatch', url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories', kind: 'wallst', weight: 0.95, base: 0 },
+];
+
+const TG_SOURCES = [
+  { id: 'WatcherGuru', label: 'Watcher Guru', kind: 'breaking', weight: 1.1, base: 0 },
+  { id: 'BWEnews', label: 'BWE News', kind: 'breaking', weight: 1.1, base: 0 },
+  { id: 'financialjuice', label: 'FinancialJuice', kind: 'wallst', weight: 1.0, base: 0 },
+  { id: 'unfolded', label: 'Unfolded', kind: 'crypto', weight: 0.9, base: 0 },
+  { id: 'whale_alert_io', label: 'Whale Alert', kind: 'whale', weight: 0.8, base: 0 },
+  { id: 'middleeastosint', label: 'Middle East OSINT', kind: 'war', weight: 0.9, base: 0 },
+  { id: 'CIG_telegram', label: 'Conflict Intel Team', kind: 'war', weight: 0.9, base: 0 },
+  { id: 'intelslava', label: 'Intel Slava', kind: 'war', weight: 0.85, base: 0 },
+];
+
+// ─── Impact rules ───────────────────────────────────────────────────────────
+// [regex, points, lean (+1 bullish, -1 bearish, 0 unclear), tag]
+const RULES = [
+  // Trump / policy
+  [/\btariffs?\b|trade war|\bduties\b|import tax/i, 30, -1, 'تعرفه'],
+  [/pause (the )?tariffs|tariff (relief|exemption)|trade deal|deal with china|trade truce/i, 25, +1, 'توافق تجاری'],
+  [/\bbitcoin\b|\bbtc\b|\bcrypto(currency)?\b|stablecoin|digital assets?|strategic (bitcoin )?reserve/i, 30, +1, 'کریپتو'],
+  [/\bpowell\b|federal reserve|\bthe fed\b|\bfomc\b/i, 20, 0, 'فدرال رزرو'],
+  [/rate cuts?|cut (interest )?rates|lower (interest )?rates|dovish/i, 25, +1, 'کاهش نرخ بهره'],
+  [/rate hikes?|raise (interest )?rates|hawkish/i, 30, -1, 'افزایش نرخ بهره'],
+  [/executive order/i, 15, 0, 'فرمان اجرایی'],
+  // Crypto-specific
+  [/etf (approval|approved|inflows?)|approves? .*etf|record inflows?/i, 40, +1, 'ETF'],
+  [/etf outflows?|outflows? from .*etf/i, 20, -1, 'خروج از ETF'],
+  [/\bsec\b.*(sues|charges|lawsuit)|crackdown|\bban(s|ned)?\b .*crypto|crypto .*\bban/i, 30, -1, 'فشار قانونی'],
+  [/\bhack(ed)?\b|exploit|drained|stolen|breach/i, 35, -1, 'هک'],
+  [/liquidat/i, 20, 0, 'لیکوئید'],
+  [/(buys|bought|acquires?|adds) [\d,.]+ ?(btc|bitcoin)|microstrategy|strategy (buys|acquires)|saylor/i, 25, +1, 'خرید نهادی'],
+  [/blackrock|fidelity|vanguard|jpmorgan|goldman/i, 10, +1, 'نهادی'],
+  [/depeg|de-peg|tether .*(freeze|halt)|usdt .*(depeg|redemption)/i, 40, -1, 'استیبل‌کوین'],
+  [/binance|coinbase|kraken/i, 8, 0, 'صرافی'],
+  [/all[- ]time high|\bath\b|new record high/i, 20, +1, 'سقف تاریخی'],
+  [/crash|plunge|tumbles?|sell-?off|dumps?/i, 20, -1, 'ریزش'],
+  [/surge|soars?|rall(y|ies)|pumps?|jumps?/i, 15, +1, 'رشد'],
+  // Macro / Wall Street
+  [/\bcpi\b|inflation (data|report)|\bpce\b|jobs report|nonfarm|\bnfp\b|payrolls|unemployment rate/i, 30, 0, 'داده اقتصادی'],
+  [/hotter than expected|above expectations|sticky inflation/i, 20, -1, 'تورم داغ'],
+  [/cooler than expected|below expectations|inflation (eases|cools)/i, 20, +1, 'تورم سرد'],
+  [/recession|bank (failure|collapse)|credit crunch|default/i, 25, -1, 'ریسک مالی'],
+  [/government shutdown|debt ceiling/i, 15, -1, 'شات‌داون'],
+  [/nasdaq|s&p 500|dow jones|wall street|stocks?/i, 5, 0, 'وال‌استریت'],
+  [/treasury yields?|10-year|dollar index|\bdxy\b/i, 10, 0, 'اوراق/دلار'],
+  // War / geopolitics
+  [/nuclear|declaration of war|invasion|full-scale war/i, 40, -1, 'جنگ'],
+  [/missile|airstrike|air strike|drone attack|bombing|explosions?/i, 25, -1, 'حمله نظامی'],
+  [/\biran\b|\bisrael\b|hormuz|\btaiwan\b|\bnato\b|russia|ukraine/i, 12, -1, 'ژئوپلیتیک'],
+  [/ceasefire|peace (deal|talks|agreement)|truce/i, 25, +1, 'آتش‌بس'],
+  [/sanctions?/i, 12, -1, 'تحریم'],
+  // Urgency markers
+  [/breaking|just in|🚨|urgent|\bflash\b/i, 10, 0, 'فوری'],
+];
+
+const BOOSTERS = [
+  [/tariffs?[\s\S]{0,60}\bchina\b|\bchina\b[\s\S]{0,60}tariffs?|\d+\s?% tariffs?/i, 15],
+  [/\$?\d+(\.\d+)?\s?(billion|bn)\b/i, 25],
+  [/(hack|exploit|drain)[\s\S]{0,80}(binance|coinbase|bybit|okx|kraken|exchange)|(binance|coinbase|bybit|okx|kraken)[\s\S]{0,40}(hack|exploit)/i, 15],
+  [/(missile|strike|attack|bomb|invade)[\s\S]{0,80}(iran|israel|russia|nato|taiwan|china|u\.?s\.?)|(iran|israel|russia|china)[\s\S]{0,60}(missile|strike|attack|launch)/i, 30],
+  [/emergency (rate|meeting)|surprise (cut|hike)/i, 30],
+];
+
+// Whale transfers: size and direction relative to exchanges.
+function whaleRule(text) {
+  const m = text.match(/([\d,]+(?:\.\d+)?)\s*(?:#?\w+)\s*\(([\d,.]+)\s*(million|billion)?\s*USD\)/i)
+    || text.match(/\(([\d,.]+)\s*(million|billion)\s*USD\)/i);
+  if (!m) return null;
+  const numStr = m.length === 4 ? m[2] : m[1];
+  const unit = (m.length === 4 ? m[3] : m[2]) || '';
+  let usd = parseFloat(numStr.replace(/,/g, ''));
+  if (/billion/i.test(unit)) usd *= 1000; // in millions
+  else if (!/million/i.test(unit)) usd /= 1e6;
+  if (usd < 100) return { skip: true };
+  const toEx = /to #?(binance|coinbase|kraken|okx|bybit|bitfinex|exchange)/i.test(text);
+  const fromEx = /from #?(binance|coinbase|kraken|okx|bybit|bitfinex|exchange)/i.test(text);
+  const pts = Math.min(45, 15 + usd / 20);
+  return { pts, lean: toEx ? -1 : fromEx ? +1 : 0, tag: `نهنگ $${Math.round(usd)}M` };
+}
+
+function scoreItem(item, src) {
+  const text = `${item.title} ${item.summary || ''}`;
+  let pts = src.base;
+  let lean = 0;
+  const tags = [];
+  const relief = /pause (the )?tariffs|tariffs? (paused|lifted|removed|cut)|tariff (relief|exemption)|trade deal|deal with china|trade truce/i.test(text);
+  for (const [re, p, l, tag] of RULES) {
+    if (!re.test(text)) continue;
+    pts += p;
+    // Keyword lean is ignored for whale posts (direction comes from exchange flow),
+    // and tariff talk inside a relief/deal headline is not bearish.
+    if (src.kind !== 'whale' && !(relief && tag === 'تعرفه')) lean += l * p;
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  // Boosters for combinations that historically move crypto hard.
+  for (const [re, p] of BOOSTERS) if (re.test(text)) pts += p;
+  if (src.kind === 'whale') {
+    const w = whaleRule(text);
+    if (!w || w.skip) return null;
+    pts += w.pts; lean += w.lean * w.pts; tags.unshift(w.tag);
+  }
+  // Trump posts with no market keywords (images, rallies) stay low.
+  if (src.kind === 'trump' && tags.length === 0) pts = 10;
+  const score = Math.max(0, Math.min(100, Math.round(pts * src.weight)));
+  if (score < 20) return null;
+  const prob = Math.round(Math.min(90, 5 + score * 0.8)); // rough chance of a ±2% BTC move within ~4h
+  const dir = lean > 8 ? 'صعودی 🟢' : lean < -8 ? 'نزولی 🔴' : 'نامشخص ⚪';
+  return { ...item, score, prob, dir, tags: tags.slice(0, 4) };
+}
+
+// ─── Fetch helpers ──────────────────────────────────────────────────────────
+async function get(url, timeout = 15000, ua = UA) {
+  const res = await fetch(url, { headers: { 'User-Agent': ua, Accept: '*/*' }, redirect: 'follow', signal: AbortSignal.timeout(timeout) });
+  if (!res.ok) throw new Error(`${res.status}`);
+  return res.text();
+}
+const decode = (s) => String(s || '')
+  .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+  .replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+  .replace(/&#0*39;|&#x0*27;|&apos;/gi, "'").replace(/&nbsp;/g, ' ')
+  .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+  .replace(/\s+/g, ' ').trim();
+
+async function fetchRss(src) {
+  const xml = await get(src.url);
+  const items = [];
+  for (const block of xml.split(/<item[\s>]/i).slice(1, 31)) {
+    const tag = (t) => { const m = block.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`, 'i')); return m ? m[1] : ''; };
+    let title = decode(tag('title'));
+    const summary = decode(tag('description')).slice(0, 400);
+    if (src.kind === 'trump' && /^(Image|Video) post from/i.test(title)) title = summary || title;
+    if (src.kind === 'trump' && summary && !/^(Image|Video)/i.test(summary)) title = summary;
+    const link = decode(tag('link')) || decode(tag('guid'));
+    const ts = Date.parse(decode(tag('pubDate')) || decode(tag('dc:date'))) || now;
+    if (!title) continue;
+    items.push({ id: hash(src.id + (link || title)), src: src.label, kind: src.kind, title: title.slice(0, 300), summary: src.kind === 'trump' ? '' : summary, link, ts });
+  }
+  return items;
+}
+
+async function fetchTg(src) {
+  const html = await get(`https://t.me/s/${src.id}`);
+  const items = [];
+  const re = /data-post="([^"]+)"([\s\S]*?)(?=data-post="|$)/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const block = m[2];
+    const t = block.match(/class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    if (!t) continue;
+    const text = decode(t[1]);
+    if (!text) continue;
+    const d = block.match(/datetime="([^"]+)"/i);
+    items.push({ id: hash(m[1]), src: src.label, kind: src.kind, title: text.slice(0, 300), summary: '', link: `https://t.me/${m[1]}`, ts: d ? Date.parse(d[1]) || now : now });
+  }
+  return items;
+}
+
+async function fetchMarkets() {
+  const out = {};
+  try {
+    const cg = JSON.parse(await get('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd&include_24hr_change=true'));
+    out.btc = cg.bitcoin; out.eth = cg.ethereum; out.sol = cg.solana;
+  } catch (e) {
+    try {
+      const cb = JSON.parse(await get('https://api.coinbase.com/v2/prices/BTC-USD/spot'));
+      out.btc = { usd: Number(cb.data.amount) };
+    } catch {}
+  }
+  try {
+    const fng = JSON.parse(await get('https://api.alternative.me/fng/'));
+    out.fng = fng.data?.[0];
+  } catch {}
+  const yq = async (sym) => {
+    try {
+      const j = JSON.parse(await get(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=1d&interval=5m`, 15000, 'Mozilla/5.0'));
+      const meta = j.chart.result[0].meta;
+      const p = meta.regularMarketPrice; const pc = meta.chartPreviousClose || meta.previousClose;
+      return { price: p, pct: pc ? ((p - pc) / pc) * 100 : null };
+    } catch (e) { console.error(`[Radar] Yahoo ${sym}: ${e.message}`); return null; }
+  };
+  const [spx, ndx, dxy, vix, gold, oil] = await Promise.all(['^GSPC', '^IXIC', 'DX-Y.NYB', '^VIX', 'GC=F', 'CL=F'].map(yq));
+  Object.assign(out, { spx, ndx, dxy, vix, gold, oil });
+  return out;
+}
+
+function hash(s) { return createHash('sha1').update(s).digest('hex').slice(0, 16); }
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const pct = (v) => (v == null || isNaN(v) ? '' : ` (${v >= 0 ? '+' : ''}${Number(v).toFixed(1)}%)`);
+const num = (v, d = 0) => (v == null || isNaN(v) ? '--' : Number(v).toLocaleString('en-US', { maximumFractionDigits: d }));
+const ago = (ts) => { const m = Math.max(0, Math.round((now - ts) / 60000)); return m < 60 ? `${m} دقیقه پیش` : `${Math.round(m / 60)} ساعت پیش`; };
+
+// ─── Messages ───────────────────────────────────────────────────────────────
+function itemLine(it) {
+  const head = `<b>${it.score}/100</b> · احتمال حرکت تند: ${it.prob}% · ${it.dir}`;
+  const body = it.link ? `<a href="${esc(it.link)}">${esc(it.title.slice(0, 220))}</a>` : esc(it.title.slice(0, 220));
+  return `${head}\n${body}\n<i>${esc(it.src)} · ${ago(it.ts)}${it.tags.length ? ' · ' + esc(it.tags.join('، ')) : ''}</i>`;
+}
+
+function marketBlock(mk) {
+  const l = [];
+  l.push(`₿ BTC $${num(mk.btc?.usd)}${pct(mk.btc?.usd_24h_change)} | ETH $${num(mk.eth?.usd)}${pct(mk.eth?.usd_24h_change)} | SOL $${num(mk.sol?.usd, 1)}${pct(mk.sol?.usd_24h_change)}`);
+  if (mk.fng) l.push(`😨 ترس و طمع: ${mk.fng.value} (${esc(mk.fng.value_classification)})`);
+  l.push(`🏛 S&P ${num(mk.spx?.price)}${pct(mk.spx?.pct)} | Nasdaq ${num(mk.ndx?.price)}${pct(mk.ndx?.pct)} | VIX ${num(mk.vix?.price, 1)}`);
+  l.push(`💵 DXY ${num(mk.dxy?.price, 2)}${pct(mk.dxy?.pct)} | طلا $${num(mk.gold?.price)}${pct(mk.gold?.pct)} | نفت $${num(mk.oil?.price, 1)}${pct(mk.oil?.pct)}`);
+  return l.join('\n');
+}
+
+function overallLean(items) {
+  let s = 0;
+  for (const it of items) s += (it.dir.startsWith('صعودی') ? 1 : it.dir.startsWith('نزولی') ? -1 : 0) * it.score;
+  return s > 40 ? 'غالباً صعودی 🟢' : s < -40 ? 'غالباً نزولی 🔴' : 'خنثی ⚪';
+}
+
+// ─── Main ───────────────────────────────────────────────────────────────────
+function loadState() {
+  try { if (existsSync(STATE_PATH)) return JSON.parse(readFileSync(STATE_PATH, 'utf8')); } catch {}
+  return { seen: {}, lastDigest: 0 };
+}
+function saveState(st) {
+  const cutoff = now - 3 * 24 * 3600e3;
+  for (const [k, v] of Object.entries(st.seen)) if (v < cutoff) delete st.seen[k];
+  mkdirSync(dirname(STATE_PATH), { recursive: true });
+  writeFileSync(STATE_PATH, JSON.stringify(st));
+}
+
+const state = loadState();
+const firstRun = !state.lastDigest;
+
+const results = await Promise.allSettled([
+  ...RSS_SOURCES.map(async (s) => (await fetchRss(s)).map((i) => scoreItem(i, s))),
+  ...TG_SOURCES.map(async (s) => (await fetchTg(s)).map((i) => scoreItem(i, s))),
+  fetchMarkets(),
+]);
+const markets = results.pop().value || {};
+const failed = [];
+let items = [];
+results.forEach((r, i) => {
+  const src = i < RSS_SOURCES.length ? RSS_SOURCES[i] : TG_SOURCES[i - RSS_SOURCES.length];
+  if (r.status === 'fulfilled') items.push(...r.value.filter(Boolean));
+  else failed.push(src.label);
+});
+
+// Dedupe near-identical headlines across sources, keep the highest score.
+const byKey = new Map();
+for (const it of items) {
+  const key = it.title.toLowerCase().replace(/[^a-z0-9 ]/g, '').split(' ').filter((w) => w.length > 3).slice(0, 8).join(' ') || it.id;
+  const prev = byKey.get(key);
+  if (!prev || it.score > prev.score) byKey.set(key, it);
+}
+items = [...byKey.values()];
+
+const windowStart = firstRun ? now - 60 * 60e3 : Math.max(state.lastDigest - 5 * 60e3, now - 3 * 3600e3);
+const fresh = items.filter((it) => !state.seen[it.id] && it.ts >= windowStart).sort((a, b) => b.score - a.score);
+console.log(`[Radar] ${items.length} scored items, ${fresh.length} new, failed sources: ${failed.join(', ') || 'none'}`);
+
+const alerter = new TelegramAlerter({ botToken: process.env.TELEGRAM_BOT_TOKEN, chatId: process.env.TELEGRAM_CHAT_ID });
+const dry = process.env.DRY_RUN === '1';
+async function send(text) {
+  console.log('\n----- MESSAGE -----\n' + text + '\n-------------------');
+  if (dry) return true;
+  if (!alerter.isConfigured) { console.error('[Radar] Telegram secrets missing'); process.exit(1); }
+  const r = await alerter.sendMessage(text, { parseMode: 'HTML', disablePreview: true });
+  if (!r.ok) console.error('[Radar] Telegram send failed');
+  return r.ok;
+}
+
+// 1) Instant alerts for very important, recent news.
+const flashes = fresh.filter((it) => it.score >= FLASH_SCORE && now - it.ts <= 45 * 60e3).slice(0, 3);
+for (const it of flashes) {
+  const ok = await send(`🚨 <b>خبر مهم — کریپتو</b>\n\n${itemLine(it)}\n\n${marketBlock(markets)}`);
+  if (ok) state.seen[it.id] = now;
+}
+
+// 2) Regular digest every DIGEST_MIN minutes.
+const due = now - state.lastDigest >= (DIGEST_MIN - 1) * 60e3;
+if (due) {
+  const top = fresh.filter((it) => !state.seen[it.id]).slice(0, 6);
+  const t = new Date(now).toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit' });
+  const parts = [`📊 <b>رادار کریپتو</b> · ${t} تهران`, '', marketBlock(markets), ''];
+  if (top.length) {
+    parts.push(`🧭 جهت کلی اخبار: ${overallLean(top)}`, '');
+    top.forEach((it, i) => parts.push(`${i + 1}. ${itemLine(it)}`, ''));
+  } else {
+    parts.push('خبر مهم تازه‌ای در این ۱۵ دقیقه نبود.');
+  }
+  if (failed.length) parts.push(`<i>منبع در دسترس نبود: ${esc(failed.join('، '))}</i>`);
+  const ok = await send(parts.join('\n').trim());
+  if (ok) {
+    state.lastDigest = now;
+    for (const it of top) state.seen[it.id] = now;
+  }
+}
+
+// Mark everything older than this run's window as seen so it never resurfaces late.
+for (const it of items) if (it.score < 20 || it.ts < windowStart) state.seen[it.id] = state.seen[it.id] || now;
+saveState(state);
+process.exit(0);

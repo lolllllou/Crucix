@@ -1,0 +1,50 @@
+name: Crucix Crypto Radar
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # checks every 5 min; instant alerts for big news, digest every 15 min
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # lets the keepalive step stop GitHub from disabling this schedule
+
+concurrency:
+  group: crypto-radar
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Restore radar state
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: crypto-radar-state-${{ github.run_id }}
+          restore-keys: crypto-radar-state-
+
+      - name: Run crypto radar
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node crypto/radar.mjs
+
+      - name: Save radar state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: crypto-radar-state-${{ github.run_id }}
+
+      - name: Keep schedule alive
+        uses: gautamkrishnar/keepalive-workflow@v2
+        with:
+          use_api: true
