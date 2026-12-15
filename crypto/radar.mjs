@@ -224,8 +224,10 @@ const ago = (ts) => { const m = Math.max(0, Math.round((now - ts) / 60000)); ret
 // ─── Messages ───────────────────────────────────────────────────────────────
 function itemLine(it) {
   const head = `<b>${it.score}/100</b> · احتمال حرکت تند: ${it.prob}% · ${it.dir}`;
-  const body = it.link ? `<a href="${esc(it.link)}">${esc(it.title.slice(0, 220))}</a>` : esc(it.title.slice(0, 220));
-  return `${head}\n${body}\n<i>${esc(it.src)} · ${ago(it.ts)}${it.tags.length ? ' · ' + esc(it.tags.join('، ')) : ''}</i>`;
+  const shown = it.fa || it.title.slice(0, 220);
+  const body = it.link ? `<a href="${esc(it.link)}">${esc(shown)}</a>` : esc(shown);
+  const why = it.why ? `\n💬 ${esc(it.why)}` : '';
+  return `${head}\n${body}${why}\n<i>${esc(it.src)} · ${ago(it.ts)}${it.tags.length ? ' · ' + esc(it.tags.join('، ')) : ''}</i>`;
 }
 
 function marketBlock(mk) {
@@ -241,6 +243,54 @@ function overallLean(items) {
   let s = 0;
   for (const it of items) s += (it.dir.startsWith('صعودی') ? 1 : it.dir.startsWith('نزولی') ? -1 : 0) * it.score;
   return s > 40 ? 'غالباً صعودی 🟢' : s < -40 ? 'غالباً نزولی 🔴' : 'خنثی ⚪';
+}
+
+
+// ─── Optional AI layer (Gemini) ─────────────────────────────────────────────
+// With LLM_API_KEY set, the newest candidates are re-scored by Gemini and get a Persian
+// one-line summary and reason. Without it (or on any error) the keyword scores stand.
+const LLM_KEY = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY;
+const LLM_MODEL = process.env.LLM_MODEL || 'gemini-flash-latest';
+
+async function aiRescore(cands, markets) {
+  if (!LLM_KEY || !cands.length) return false;
+  const list = cands.map((c, i) => `[${i}] (${c.src}) ${c.title.slice(0, 280)}`).join('\n');
+  const sys = `You are a crypto market analyst. For each news item judge its likely effect on Bitcoin and the crypto market over the next ~4 hours.
+Weigh Donald Trump's statements (tariffs, Fed, crypto policy), war/geopolitical escalation, Wall Street/macro data, and major crypto-specific events (hacks, ETFs, regulation, large flows) most heavily. Ignore routine or irrelevant items (score them low).
+Return ONLY a JSON array, one object per item: {"i": index, "impact": 0-100, "prob": 0-100 (chance of a >=2% BTC move within ~4h caused or amplified by this news), "dir": "bull"|"bear"|"neutral", "fa": "one-line Persian summary of the news (max 25 words)", "why": "short Persian reason for the expected effect (max 15 words)"}.`;
+  const ctx = `Market now: BTC $${markets.btc?.usd ?? '?'} (24h ${markets.btc?.usd_24h_change?.toFixed?.(1) ?? '?'}%), Fear&Greed ${markets.fng?.value ?? '?'}.\n\nItems:\n${list}`;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [{ parts: [{ text: ctx }] }],
+        generationConfig: { maxOutputTokens: 4096, temperature: 0.2, responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } },
+      }),
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const data = await res.json();
+    const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
+    const arr = JSON.parse(text.replace(/^```(json)?|```$/g, '').trim());
+    for (const r of arr) {
+      const c = cands[r.i];
+      if (!c) continue;
+      const impact = Math.max(0, Math.min(100, Number(r.impact) || 0));
+      c.score = Math.round(0.65 * impact + 0.35 * c.score);
+      c.prob = Math.max(0, Math.min(95, Math.round(Number(r.prob) || c.prob)));
+      c.dir = r.dir === 'bull' ? 'صعودی 🟢' : r.dir === 'bear' ? 'نزولی 🔴' : 'نامشخص ⚪';
+      if (r.fa) c.fa = String(r.fa).slice(0, 300);
+      if (r.why) c.why = String(r.why).slice(0, 200);
+      c.ai = true;
+    }
+    console.log(`[Radar] AI re-scored ${arr.length} items with ${LLM_MODEL}`);
+    return true;
+  } catch (e) {
+    console.error('[Radar] AI layer skipped:', e.message);
+    return false;
+  }
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -284,6 +334,11 @@ items = [...byKey.values()];
 const windowStart = firstRun ? now - 60 * 60e3 : Math.max(state.lastDigest - 5 * 60e3, now - 3 * 3600e3);
 const fresh = items.filter((it) => !state.seen[it.id] && it.ts >= windowStart).sort((a, b) => b.score - a.score);
 console.log(`[Radar] ${items.length} scored items, ${fresh.length} new, failed sources: ${failed.join(', ') || 'none'}`);
+
+// AI pass: only when something new could be alerted now or is going into a digest soon.
+const dueSoon = now - state.lastDigest >= (DIGEST_MIN - 1) * 60e3;
+const aiCands = fresh.filter((it) => (dueSoon || it.score >= 45) && now - it.ts <= 3 * 3600e3).slice(0, 10);
+if (await aiRescore(aiCands, markets)) fresh.sort((a, b) => b.score - a.score);
 
 const alerter = new TelegramAlerter({ botToken: process.env.TELEGRAM_BOT_TOKEN, chatId: process.env.TELEGRAM_CHAT_ID });
 const dry = process.env.DRY_RUN === '1';
