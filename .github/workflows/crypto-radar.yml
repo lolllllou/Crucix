@@ -1,12 +1,16 @@
 name: Crucix Crypto Radar
 
+# GitHub's cron is unreliable (often late or skipped), so each run stays alive for ~5h45m,
+# running the radar every 5 minutes, then starts the next run itself. The hourly cron is only
+# a backup that restarts the chain if it ever breaks.
 on:
   schedule:
-    - cron: '*/5 * * * *'   # checks every 5 min; instant alerts for big news, digest every 15 min
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write   # only for the keepalive commit that stops GitHub disabling this schedule
+  contents: write   # keepalive commit
+  actions: write    # lets a run start the next one
 
 concurrency:
   group: crypto-radar
@@ -15,7 +19,7 @@ concurrency:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -30,12 +34,19 @@ jobs:
           key: crypto-radar-state-${{ github.run_id }}
           restore-keys: crypto-radar-state-
 
-      - name: Run crypto radar
+      - name: Run crypto radar every 5 minutes
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: node crypto/radar.mjs
+        run: |
+          end=$(( SECONDS + 345 * 60 ))
+          while [ $SECONDS -lt $end ]; do
+            start=$SECONDS
+            timeout 240 node crypto/radar.mjs || echo "radar run failed, continuing"
+            wait=$(( 300 - (SECONDS - start) ))
+            [ $wait -gt 0 ] && [ $(( SECONDS + wait )) -lt $end ] && sleep $wait || break
+          done
 
       - name: Save radar state
         if: always()
@@ -44,8 +55,17 @@ jobs:
           path: .state
           key: crypto-radar-state-${{ github.run_id }}
 
-      - name: Keep schedule alive
-        if: github.event_name == 'schedule'
+      - name: Start the next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/crypto-radar.yml/dispatches" \
+            -d '{"ref":"${{ github.ref_name }}"}' && echo "next run queued"
+
+      - name: Keep repo active
+        if: always()
         run: |
           last=$(git log -1 --format=%ct)
           if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
