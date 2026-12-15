@@ -421,8 +421,14 @@ async function send(text) {
   console.log('\n----- MESSAGE -----\n' + text + '\n-------------------');
   if (dry) return true;
   if (!alerter.isConfigured) { console.error('[Radar] Telegram secrets missing'); process.exit(1); }
+  // Owner first, then any extra subscribers (TELEGRAM_EXTRA_CHAT_IDS, comma separated).
+  const extra = String(process.env.TELEGRAM_EXTRA_CHAT_IDS || '').split(/[,\s]+/).filter(Boolean);
   const r = await alerter.sendMessage(text, { parseMode: 'HTML', disablePreview: true });
   if (!r.ok) console.error('[Radar] Telegram send failed');
+  for (const id of extra) {
+    const x = await alerter.sendMessage(text, { parseMode: 'HTML', disablePreview: true, chatId: id });
+    if (!x.ok) console.error('[Radar] send to an extra subscriber failed (they may need to press /start first)');
+  }
   return r.ok;
 }
 

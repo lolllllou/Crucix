@@ -14,6 +14,9 @@ import { join } from 'node:path';
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER = String(process.env.TELEGRAM_CHAT_ID || '');
+// Everyone allowed to use the bot: the owner plus TELEGRAM_EXTRA_CHAT_IDS (comma separated).
+const ALLOWED = new Set([OWNER, ...String(process.env.TELEGRAM_EXTRA_CHAT_IDS || '').split(/[,\s]+/).filter(Boolean)]);
+const allowed = (chatId, fromId) => ALLOWED.has(String(chatId)) || ALLOWED.has(String(fromId));
 const UNTIL = Number(process.env.BOT_UNTIL || Date.now() + 5.7 * 3600e3);
 const STATE_PATH = process.env.CRYPTO_STATE || '.state/crypto.json';
 const LLM_KEY = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY;
@@ -239,7 +242,7 @@ async function handle(update) {
   if (update.callback_query) {
     const cq = update.callback_query;
     const chatId = cq.message?.chat?.id;
-    if (String(chatId) !== OWNER && String(cq.from?.id) !== OWNER) {
+    if (!allowed(chatId, cq.from?.id)) {
       return tg('answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ این ربات خصوصی است.', show_alert: true });
     }
     const quick = ['menu', 'help', 'status', 'quote'].includes(cq.data);
@@ -251,7 +254,7 @@ async function handle(update) {
   if (!msg?.text) return;
   if (Date.now() / 1000 - msg.date > 15 * 60) return; // ignore stale commands queued while the bot was off
   const chatId = msg.chat.id;
-  if (String(chatId) !== OWNER && String(msg.from?.id) !== OWNER) {
+  if (!allowed(chatId, msg.from?.id)) {
     return tg('sendMessage', { chat_id: chatId, text: '⛔ این ربات خصوصی است.' });
   }
   const cmd = msg.text.trim().split(/[\s@]/)[0].toLowerCase();
