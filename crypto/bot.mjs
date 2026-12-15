@@ -17,7 +17,7 @@ const OWNER = String(process.env.TELEGRAM_CHAT_ID || '');
 const UNTIL = Number(process.env.BOT_UNTIL || Date.now() + 5.7 * 3600e3);
 const STATE_PATH = process.env.CRYPTO_STATE || '.state/crypto.json';
 const LLM_KEY = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY;
-const LLM_MODEL = process.env.LLM_MODEL || 'gemini-flash-latest';
+const LLM_MODEL = process.env.LLM_MODEL || 'gemini-flash-lite-latest';
 const API = `https://api.telegram.org/bot${TOKEN}`;
 const STARTED = Date.now();
 if (!TOKEN || !OWNER) { console.error('[Bot] Telegram secrets missing'); process.exit(1); }
@@ -147,7 +147,8 @@ async function runCheck(kind) {
       if (!existsSync(out)) return '⚠️ بررسی کامل منابع این بار کامل نشد. چند دقیقه دیگر دوباره امتحان کن.';
       return await sweepPersian(readFileSync(out, 'utf8'));
     }
-    await runScript('crypto/radar.mjs', { RADAR_MODE: kind, RADAR_OUT: out }, 110000);
+    const r = await runScript('crypto/radar.mjs', { RADAR_MODE: kind, RADAR_OUT: out }, 170000);
+    if (r.err) console.error(`[Bot] ${kind} stderr:`, r.err.slice(-800));
     if (!existsSync(out)) return '⚠️ این بار منابع جواب ندادند. چند دقیقه دیگر دوباره امتحان کن.';
     return readFileSync(out, 'utf8');
   } finally {
@@ -159,21 +160,24 @@ async function runCheck(kind) {
 async function sweepPersian(brief) {
   const header = '🌍 <b>بررسی کامل منابع Crucix</b>\n\n';
   if (!LLM_KEY) return header + brief;
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: 'You are a macro and crypto analyst. Summarise this OSINT intelligence brief in Persian for a crypto trader: 4–6 short lines with emoji markers covering the most important signals and what they likely mean for Bitcoin and crypto. Plain text only, no markdown or HTML. Max 120 words. Do not invent data.' }] },
-        contents: [{ parts: [{ text: brief.replace(/<[^>]+>/g, '') }] }],
-        generationConfig: { maxOutputTokens: 2048, temperature: 0.3, thinkingConfig: { thinkingBudget: 0 } },
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
-    const data = await res.json();
-    const fa = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
-    if (fa) return `${header}🧠 <b>جمع‌بندی برای کریپتو:</b>\n${esc(fa)}\n\n<b>— گزارش کامل —</b>\n${brief}`;
-  } catch (e) { console.error('[Bot] sweep summary:', e.message); }
+  for (const model of [LLM_MODEL, 'gemini-flash-latest']) {
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: 'You are a macro and crypto analyst. Summarise this OSINT intelligence brief in Persian for a crypto trader: 4–6 short lines with emoji markers covering the most important signals and what they likely mean for Bitcoin and crypto. Plain text only, no markdown or HTML. Max 120 words. Do not invent data.' }] },
+          contents: [{ parts: [{ text: brief.replace(/<[^>]+>/g, '') }] }],
+          generationConfig: { maxOutputTokens: 8192, temperature: 0.3 },
+        }),
+        signal: AbortSignal.timeout(40000),
+      });
+      const data = await res.json();
+      const fa = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
+      if (fa) return `${header}🧠 <b>جمع‌بندی برای کریپتو:</b>\n${esc(fa)}\n\n<b>— گزارش کامل —</b>\n${brief}`;
+      console.error('[Bot] sweep summary:', model, res.status, data.error?.message || 'empty');
+    } catch (e) { console.error('[Bot] sweep summary:', model, e.message); }
+  }
   return header + brief;
 }
 

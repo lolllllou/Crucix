@@ -250,7 +250,7 @@ function overallLean(items) {
 // With LLM_API_KEY set, the newest candidates are re-scored by Gemini and get a Persian
 // one-line summary and reason. Without it (or on any error) the keyword scores stand.
 const LLM_KEY = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY;
-const LLM_MODEL = process.env.LLM_MODEL || 'gemini-flash-latest';
+const LLM_MODEL = process.env.LLM_MODEL || 'gemini-flash-lite-latest';
 
 async function aiRescore(cands, markets) {
   if (!LLM_KEY || !cands.length) return false;
@@ -260,19 +260,8 @@ Weigh Donald Trump's statements (tariffs, Fed, crypto policy), war/geopolitical 
 Return ONLY a JSON array, one object per item: {"i": index, "impact": 0-100, "prob": 0-100 (chance of a >=2% BTC move within ~4h caused or amplified by this news), "dir": "bull"|"bear"|"neutral", "fa": "one-line Persian summary of the news (max 25 words)", "why": "short Persian reason for the expected effect (max 15 words)"}.`;
   const ctx = `Market now: BTC $${markets.btc?.usd ?? '?'} (24h ${markets.btc?.usd_24h_change?.toFixed?.(1) ?? '?'}%), Fear&Greed ${markets.fng?.value ?? '?'}.\n\nItems:\n${list}`;
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: sys }] },
-        contents: [{ parts: [{ text: ctx }] }],
-        generationConfig: { maxOutputTokens: 4096, temperature: 0.2, responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } },
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
-    if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const data = await res.json();
-    const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
+    const text = await gemini(sys, ctx, true);
+    if (!text) throw new Error('no answer');
     const arr = JSON.parse(text.replace(/^```(json)?|```$/g, '').trim());
     for (const r of arr) {
       const c = cands[r.i];
@@ -294,23 +283,35 @@ Return ONLY a JSON array, one object per item: {"i": index, "impact": 0-100, "pr
 }
 
 
+// Gemini call with retries: busy (429/5xx) or model errors fall back to the lite model.
+const FALLBACK_MODEL = 'gemini-flash-latest';
 async function gemini(system, user, json = false) {
   if (!LLM_KEY) return null;
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ parts: [{ text: user }] }],
-        generationConfig: { maxOutputTokens: 4096, temperature: 0.3, thinkingConfig: { thinkingBudget: 0 }, ...(json ? { responseMimeType: 'application/json' } : {}) },
-      }),
-      signal: AbortSignal.timeout(50000),
-    });
-    if (!res.ok) throw new Error(`Gemini ${res.status}`);
-    const data = await res.json();
-    return (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
-  } catch (e) { console.error('[Radar] Gemini:', e.message); return null; }
+  const models = [LLM_MODEL, FALLBACK_MODEL, LLM_MODEL].filter((m, i, a) => i < 2 || m !== a[1]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const model = models[Math.min(attempt, models.length - 1)];
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': LLM_KEY },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ parts: [{ text: user }] }],
+          generationConfig: { maxOutputTokens: 8192, temperature: 0.3, ...(json ? { responseMimeType: 'application/json' } : {}) },
+        }),
+        signal: AbortSignal.timeout(32000),
+      });
+      if (!res.ok) throw new Error(`${model} ${res.status}: ${(await res.text()).replace(/\s+/g, ' ').slice(0, 200)}`);
+      const data = await res.json();
+      const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
+      if (text) return text;
+      throw new Error(`${model}: empty answer (${data.candidates?.[0]?.finishReason || 'no candidates'})`);
+    } catch (e) {
+      console.error('[Radar] Gemini:', e.message);
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+    }
+  }
+  return null;
 }
 
 const TRUMP_RE = /trump|truth social|white house|tariff/i;
