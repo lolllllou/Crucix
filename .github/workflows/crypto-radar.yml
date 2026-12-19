@@ -50,6 +50,8 @@ jobs:
           BOT_PID=$!
           while [ $SECONDS -lt $end ]; do
             start=$SECONDS
+            # Pick up radar edits pushed during this run (design, sources, rules) without a restart.
+            git fetch -q --depth 1 origin "$GITHUB_REF_NAME" 2>/dev/null && git checkout -q FETCH_HEAD -- crypto/radar.mjs 2>/dev/null || true
             timeout 240 node crypto/radar.mjs || echo "radar run failed, continuing"
             wait=$(( 300 - (SECONDS - start) ))
             [ $wait -gt 0 ] && [ $(( SECONDS + wait )) -lt $end ] && sleep $wait || break
