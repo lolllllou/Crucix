@@ -219,30 +219,65 @@ function hash(s) { return createHash('sha1').update(s).digest('hex').slice(0, 16
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const pct = (v) => (v == null || isNaN(v) ? '' : ` (${v >= 0 ? '+' : ''}${Number(v).toFixed(1)}%)`);
 const num = (v, d = 0) => (v == null || isNaN(v) ? '--' : Number(v).toLocaleString('en-US', { maximumFractionDigits: d }));
-const ago = (ts) => { const m = Math.max(0, Math.round((now - ts) / 60000)); return m < 60 ? `${m} دقیقه پیش` : `${Math.round(m / 60)} ساعت پیش`; };
+const ago = (ts) => { const m = Math.max(0, Math.round((now - ts) / 60000)); return m < 60 ? `${Number(m).toLocaleString("fa-IR")} دقیقه پیش` : `${Math.round(m / 60).toLocaleString("fa-IR")} ساعت پیش`; };
 
 // ─── Messages ───────────────────────────────────────────────────────────────
+// Telegram HTML. Market numbers sit in a monospace <pre> table so columns line up;
+// each news item is a bold linked headline over a quoted details block.
+const SEP = '━━━━━━━━━━━━━━━━━━';
+const faNum = (v) => Number(v).toLocaleString('fa-IR');
+const bar = (v, n = 10) => { const k = Math.max(0, Math.min(n, Math.round((Number(v) || 0) / (100 / n)))); return '▰'.repeat(k) + '▱'.repeat(n - k); };
+const badge = (s) => (s >= 70 ? '🔥' : s >= 50 ? '⚡' : s >= 30 ? '🔸' : '▫️');
+const dirIcon = (d) => (d.startsWith('صعودی') ? '📈 صعودی' : d.startsWith('نزولی') ? '📉 نزولی' : '➖ نامشخص');
+const arrow = (v) => (v == null || isNaN(v) ? '' : `${v >= 0 ? '▲' : '▼'} ${Math.abs(Number(v)).toFixed(1)}%`);
+
 function itemLine(it) {
-  const head = `<b>${it.score}/100</b> · احتمال حرکت تند: ${it.prob}% · ${it.dir}`;
-  const shown = it.fa || it.title.slice(0, 220);
-  const body = it.link ? `<a href="${esc(it.link)}">${esc(shown)}</a>` : esc(shown);
-  const why = it.why ? `\n💬 ${esc(it.why)}` : '';
-  return `${head}\n${body}${why}\n<i>${esc(it.src)} · ${ago(it.ts)}${it.tags.length ? ' · ' + esc(it.tags.join('، ')) : ''}</i>`;
+  const shown = esc(it.fa || it.title.slice(0, 220));
+  const head = `${badge(it.score)} <b>${it.link ? `<a href="${esc(it.link)}">${shown}</a>` : shown}</b>`;
+  const rows = [];
+  if (it.why) rows.push(`💬 ${esc(it.why)}`);
+  rows.push(`${dirIcon(it.dir)} · امتیاز <b>${faNum(it.score)}</b> ${bar(it.score)} · احتمال حرکت ${faNum(it.prob)}٪`);
+  const tags = it.tags.length ? ' · ' + it.tags.map((t) => '#' + esc(t).replace(/[\s‌]+/g, '_')).join(' ') : '';
+  rows.push(`🗞 ${esc(it.src)} · ${ago(it.ts)}${tags}`);
+  return `${head}\n<blockquote>${rows.join('\n')}</blockquote>`;
 }
 
 function marketBlock(mk) {
-  const l = [];
-  l.push(`₿ BTC $${num(mk.btc?.usd)}${pct(mk.btc?.usd_24h_change)} | ETH $${num(mk.eth?.usd)}${pct(mk.eth?.usd_24h_change)} | SOL $${num(mk.sol?.usd, 1)}${pct(mk.sol?.usd_24h_change)}`);
-  if (mk.fng) l.push(`😨 ترس و طمع: ${mk.fng.value} (${esc(mk.fng.value_classification)})`);
-  l.push(`🏛 S&P ${num(mk.spx?.price)}${pct(mk.spx?.pct)} | Nasdaq ${num(mk.ndx?.price)}${pct(mk.ndx?.pct)} | VIX ${num(mk.vix?.price, 1)}`);
-  l.push(`💵 DXY ${num(mk.dxy?.price, 2)}${pct(mk.dxy?.pct)} | طلا $${num(mk.gold?.price)}${pct(mk.gold?.pct)} | نفت $${num(mk.oil?.price, 1)}${pct(mk.oil?.pct)}`);
-  return l.join('\n');
+  const row = (name, price, ch) => `${name.padEnd(5)}${String(price).padStart(9)}  ${arrow(ch)}`.trimEnd();
+  const l = [
+    row('BTC', '$' + num(mk.btc?.usd), mk.btc?.usd_24h_change),
+    row('ETH', '$' + num(mk.eth?.usd), mk.eth?.usd_24h_change),
+    row('SOL', '$' + num(mk.sol?.usd, 1), mk.sol?.usd_24h_change),
+    '─'.repeat(22),
+    row('S&P', num(mk.spx?.price), mk.spx?.pct),
+    row('NDX', num(mk.ndx?.price), mk.ndx?.pct),
+    row('VIX', num(mk.vix?.price, 1), null),
+    row('DXY', num(mk.dxy?.price, 2), mk.dxy?.pct),
+    row('GOLD', '$' + num(mk.gold?.price), mk.gold?.pct),
+    row('OIL', '$' + num(mk.oil?.price, 1), mk.oil?.pct),
+  ];
+  let out = `💹 <b>نبض بازار</b>\n<pre>${esc(l.join('\n'))}</pre>`;
+  if (mk.fng) out += `\n😨 ترس و طمع: <b>${faNum(mk.fng.value)}</b> ${bar(mk.fng.value)} ${esc(mk.fng.value_classification)}`;
+  return out;
+}
+
+// One-line prices for instant alerts.
+function marketMini(mk) {
+  const p = (n, v, ch, d = 0) => `${n} $${num(v, d)} ${arrow(ch)}`;
+  return `<code>${esc([p('BTC', mk.btc?.usd, mk.btc?.usd_24h_change), p('ETH', mk.eth?.usd, mk.eth?.usd_24h_change)].join('  │  '))}</code>`;
 }
 
 function overallLean(items) {
   let s = 0;
   for (const it of items) s += (it.dir.startsWith('صعودی') ? 1 : it.dir.startsWith('نزولی') ? -1 : 0) * it.score;
-  return s > 40 ? 'غالباً صعودی 🟢' : s < -40 ? 'غالباً نزولی 🔴' : 'خنثی ⚪';
+  return s > 40 ? '📈 غالباً صعودی' : s < -40 ? '📉 غالباً نزولی' : '⚖️ خنثی';
+}
+
+function footer(extra = '') {
+  const ok = RSS_SOURCES.length + TG_SOURCES.length - failed.length;
+  const ai = items.some((it) => it.ai) ? ' · 🧠 تحلیل Gemini' : '';
+  const miss = failed.length ? `\n⚠️ در دسترس نبود: ${esc(failed.join('، '))}` : '';
+  return `<i>🛰 ${faNum(items.length)} خبر از ${faNum(ok)} منبع${ai}${extra}${miss}</i>`;
 }
 
 
@@ -330,25 +365,23 @@ async function onDemand(mode) {
     const list = pool.map((it, i) => `[${i + 1}] (${it.src}, score ${it.score}) ${it.title.slice(0, 240)}`).join('\n') || '(no notable news)';
     const sys = `You are a senior crypto market strategist writing for a Persian-speaking trader on Telegram. Write in Persian. Plain text only (no markdown, no asterisks, no HTML), short lines, a few emojis as section markers.
 Structure: 1) one-line overall verdict for BTC in the next 4–24h (bullish/bearish/range) with a confidence %, 2) 3–5 key drivers from the news and markets, 3) main risks to watch, 4) a short practical takeaway (not financial advice). Max ~170 words. Base everything on the data given; do not invent prices or events.`;
-    const ctx = `Time: ${new Date(now).toISOString()}\nMarkets:\n${marketBlock(markets).replace(/<[^>]+>/g, '')}\n\nTop news (last 3h, keyword scored):\n${list}`;
+    const ctx = `Time: ${new Date(now).toISOString()}\nMarkets:\n${marketBlock(markets).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&')}\n\nTop news (last 3h, keyword scored):\n${list}`;
     const txt = await gemini(sys, ctx);
     if (!txt) finishOnDemand('🧠 <b>تحلیل هوش مصنوعی</b>\n\nفعلاً هوش مصنوعی در دسترس نیست. چند دقیقه دیگر دوباره امتحان کن.');
-    finishOnDemand(`🧠 <b>تحلیل هوش مصنوعی بازار</b> · ${tehranTime()} تهران\n\n${esc(txt)}\n\n${marketBlock(markets)}`);
+    finishOnDemand(`🧠 <b>تحلیل هوش مصنوعی بازار</b> │ ${tehranTime()} تهران\n${SEP}\n<blockquote>${esc(txt)}</blockquote>\n${SEP}\n${marketBlock(markets)}`);
   }
 
   pool = pool.slice(0, mode === 'scan' ? 10 : 8);
   await aiRescore(pool, markets);
   pool.sort((a, b) => b.score - a.score);
   const shown = pool.slice(0, mode === 'scan' ? 7 : 6);
-  const parts = [`${title} · ${tehranTime()} تهران`, ''];
-  if (mode === 'scan') parts.push(marketBlock(markets), '');
-  if (shown.length) {
-    parts.push(`🧭 جهت کلی: ${overallLean(shown)}`, '');
-    shown.forEach((it, i) => parts.push(`${i + 1}. ${itemLine(it)}`, ''));
-  } else {
-    parts.push(`در ${hours} ساعت گذشته خبر قابل‌توجهی در این دسته نبود.`);
-  }
-  parts.push(`<i>${items.length} خبر از ${RSS_SOURCES.length + TG_SOURCES.length - failed.length} منبع بررسی شد${failed.length ? ' · در دسترس نبود: ' + esc(failed.join('، ')) : ''}</i>`);
+  const parts = [`${title} │ ${tehranTime()} تهران`];
+  if (shown.length) parts.push(`🧭 جهت کلی: <b>${overallLean(shown)}</b>`);
+  parts.push(SEP);
+  if (mode === 'scan') parts.push(marketBlock(markets), SEP);
+  if (shown.length) shown.forEach((it) => parts.push(itemLine(it), ''));
+  else parts.push(`در ${faNum(hours)} ساعت گذشته خبر قابل‌توجهی در این دسته نبود.`, '');
+  parts.push(footer());
   finishOnDemand(parts.join('\n').trim());
 }
 
@@ -435,7 +468,7 @@ async function send(text) {
 // 1) Instant alerts for very important, recent news.
 const flashes = fresh.filter((it) => it.score >= FLASH_SCORE && now - it.ts <= 45 * 60e3).slice(0, 3);
 for (const it of flashes) {
-  const ok = await send(`🚨 <b>خبر مهم — کریپتو</b>\n\n${itemLine(it)}\n\n${marketBlock(markets)}`);
+  const ok = await send(`🚨 <b>هشدار فوری کریپتو</b> │ ${tehranTime()} تهران\n${SEP}\n${itemLine(it)}\n${SEP}\n${marketMini(markets)}`);
   if (ok) state.seen[it.id] = now;
 }
 
@@ -444,14 +477,12 @@ const due = now - state.lastDigest >= (DIGEST_MIN - 1) * 60e3;
 if (due) {
   const top = fresh.filter((it) => !state.seen[it.id]).slice(0, 6);
   const t = new Date(now).toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit' });
-  const parts = [`📊 <b>رادار کریپتو</b> · ${t} تهران`, '', marketBlock(markets), ''];
-  if (top.length) {
-    parts.push(`🧭 جهت کلی اخبار: ${overallLean(top)}`, '');
-    top.forEach((it, i) => parts.push(`${i + 1}. ${itemLine(it)}`, ''));
-  } else {
-    parts.push('خبر مهم تازه‌ای در این ۱۵ دقیقه نبود.');
-  }
-  if (failed.length) parts.push(`<i>منبع در دسترس نبود: ${esc(failed.join('، '))}</i>`);
+  const parts = [`📡 <b>رادار کریپتو</b> │ ${t} تهران`];
+  if (top.length) parts.push(`🧭 جهت کلی اخبار: <b>${overallLean(top)}</b>`);
+  parts.push(SEP, marketBlock(markets), SEP);
+  if (top.length) top.forEach((it) => parts.push(itemLine(it), ''));
+  else parts.push('🌙 در این ۱۵ دقیقه خبر مهم تازه‌ای نبود.', '');
+  parts.push(footer(' · گزارش بعدی ۱۵ دقیقه دیگر'));
   const ok = await send(parts.join('\n').trim());
   if (ok) {
     state.lastDigest = now;
