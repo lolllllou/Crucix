@@ -26,6 +26,12 @@ const RSS_SOURCES = [
   { id: 'cointelegraph', label: 'Cointelegraph', url: 'https://cointelegraph.com/rss', kind: 'crypto', weight: 1.0, base: 0 },
   { id: 'decrypt', label: 'Decrypt', url: 'https://decrypt.co/feed', kind: 'crypto', weight: 1.0, base: 0 },
   { id: 'theblock', label: 'The Block', url: 'https://www.theblock.co/rss.xml', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'dlnews', label: 'DL News', url: 'https://www.dlnews.com/arc/outboundfeeds/rss/', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'defiant', label: 'The Defiant', url: 'https://thedefiant.io/api/feed', kind: 'web3', weight: 0.95, base: 0 },
+  { id: 'btcmag', label: 'Bitcoin Magazine', url: 'https://bitcoinmagazine.com/.rss/full/', kind: 'crypto', weight: 0.9, base: 0 },
+  { id: 'cryptoslate', label: 'CryptoSlate', url: 'https://cryptoslate.com/feed/', kind: 'crypto', weight: 0.9, base: 0 },
+  { id: 'beincrypto', label: 'BeInCrypto', url: 'https://beincrypto.com/feed/', kind: 'crypto', weight: 0.85, base: 0 },
+  { id: 'cryptopotato', label: 'CryptoPotato', url: 'https://cryptopotato.com/feed/', kind: 'crypto', weight: 0.85, base: 0 },
   { id: 'cnbc', label: 'CNBC Markets', url: 'https://www.cnbc.com/id/100003114/device/rss/rss.html', kind: 'wallst', weight: 0.95, base: 0 },
   { id: 'marketwatch', label: 'MarketWatch', url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories', kind: 'wallst', weight: 0.95, base: 0 },
 ];
@@ -35,6 +41,9 @@ const TG_SOURCES = [
   { id: 'BWEnews', label: 'BWE News', kind: 'breaking', weight: 1.1, base: 0 },
   { id: 'financialjuice', label: 'FinancialJuice', kind: 'wallst', weight: 1.0, base: 0 },
   { id: 'unfolded', label: 'Unfolded', kind: 'crypto', weight: 0.9, base: 0 },
+  { id: 'unfolded_defi', label: 'Unfolded DeFi', kind: 'web3', weight: 0.9, base: 0 },
+  { id: 'wublockchainenglish', label: 'Wu Blockchain', kind: 'crypto', weight: 1.0, base: 0 },
+  { id: 'binance_announcements', label: 'Binance Announcements', kind: 'web3', weight: 0.95, base: 0 },
   { id: 'whale_alert_io', label: 'Whale Alert', kind: 'whale', weight: 0.8, base: 0 },
   { id: 'middleeastosint', label: 'Middle East OSINT', kind: 'war', weight: 0.9, base: 0 },
   { id: 'CIG_telegram', label: 'Conflict Intel Team', kind: 'war', weight: 0.9, base: 0 },
@@ -65,6 +74,16 @@ const RULES = [
   [/all[- ]time high|\bath\b|new record high/i, 20, +1, 'سقف تاریخی'],
   [/crash|plunge|tumbles?|sell-?off|dumps?/i, 20, -1, 'ریزش'],
   [/surge|soars?|rall(y|ies)|pumps?|jumps?/i, 15, +1, 'رشد'],
+  // Web3 / altcoins
+  [/will list|lists? .{0,40}\b(on|at)\b .{0,15}(binance|coinbase|upbit|okx|bybit|robinhood)|new (spot )?listing|launchpool|launchpad|hodler airdrop/i, 30, +1, 'لیستینگ'],
+  [/delist|will (remove|cease trading)/i, 30, -1, 'دلیست'],
+  [/airdrop/i, 18, 0, 'ایردراپ'],
+  [/token unlocks?|unlocks? .{0,30}(tokens?|supply)|vesting/i, 20, -1, 'آنلاک_توکن'],
+  [/mainnet|hard ?fork|network upgrade|upgrade (goes live|activated)|testnet/i, 15, 0, 'آپگرید_شبکه'],
+  [/\bdefi\b|\btvl\b|layer[- ]?2|\bl2s?\b|rollup|restaking|staking|\bdex\b/i, 12, 0, 'دیفای'],
+  [/\bnfts?\b|memecoins?|meme coins?/i, 10, 0, 'NFT_میم'],
+  [/ethereum|solana|\beth\b|\bsol\b|\bxrp\b|ripple|hyperliquid|\bton\b|cardano|chainlink/i, 12, 0, 'آلت‌کوین'],
+  [/withdrawals? (paused|suspended|halted)|(paused|suspends?|halts?) withdrawals|outage|insolven/i, 30, -1, 'توقف_صرافی'],
   // Macro / Wall Street
   [/\bcpi\b|inflation (data|report)|\bpce\b|jobs report|nonfarm|\bnfp\b|payrolls|unemployment rate/i, 30, 0, 'داده اقتصادی'],
   [/hotter than expected|above expectations|sticky inflation/i, 20, -1, 'تورم داغ'],
@@ -291,7 +310,7 @@ async function aiRescore(cands, markets) {
   if (!LLM_KEY || !cands.length) return false;
   const list = cands.map((c, i) => `[${i}] (${c.src}) ${c.title.slice(0, 280)}`).join('\n');
   const sys = `You are a crypto market analyst. For each news item judge its likely effect on Bitcoin and the crypto market over the next ~4 hours.
-Weigh Donald Trump's statements (tariffs, Fed, crypto policy), war/geopolitical escalation, Wall Street/macro data, and major crypto-specific events (hacks, ETFs, regulation, large flows) most heavily. Ignore routine or irrelevant items (score them low).
+Weigh Donald Trump's statements (tariffs, Fed, crypto policy), war/geopolitical escalation, Wall Street/macro data, and major crypto/Web3 events (hacks and DeFi exploits, ETFs, regulation, large flows, exchange listings/delistings, token unlocks, big protocol upgrades) most heavily; for altcoin-specific news judge the effect on that coin and the wider altcoin market. Ignore routine or irrelevant items (score them low).
 Return ONLY a JSON array, one object per item: {"i": index, "impact": 0-100, "prob": 0-100 (chance of a >=2% BTC move within ~4h caused or amplified by this news), "dir": "bull"|"bear"|"neutral", "fa": "one-line Persian summary of the news (max 25 words)", "why": "short Persian reason for the expected effect (max 15 words)"}.`;
   const ctx = `Market now: BTC $${markets.btc?.usd ?? '?'} (24h ${markets.btc?.usd_24h_change?.toFixed?.(1) ?? '?'}%), Fear&Greed ${markets.fng?.value ?? '?'}.\n\nItems:\n${list}`;
   try {
